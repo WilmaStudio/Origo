@@ -6,19 +6,24 @@
 #   Panel 2 (Edit/Object) : 3D cursor -> selection, origin -> selection
 #   Panel 3 (Object Mode) : Drop to Surface (hotkey: V)
 #
+#   UI icons live in ./icons (regenerate with tools/make_icons.py)
+#
 # Written for Blender 5.2.  Everything here is original code.
 
 import random
 from math import cos, pi, sin, sqrt
+from pathlib import Path
 
 import bpy
 import numpy as np
+import bpy.utils.previews
 from bpy.props import (
     BoolProperty,
     EnumProperty,
     FloatProperty,
     IntProperty,
     PointerProperty,
+    StringProperty,
 )
 from bpy.types import AddonPreferences, Operator, Panel, PropertyGroup
 from mathutils import Matrix, Vector
@@ -33,17 +38,11 @@ DROP_KEY = "V"
 ORIGIN_TYPES = {"MESH", "CURVE", "SURFACE", "FONT"}
 COLLIDER_TYPES = {"MESH", "CURVE", "SURFACE", "FONT"}
 
-# axis -> (axis icon, ((mode, label, icon), ...))   mode: MIN / CENTER / MAX
+# axis -> ((mode, label), ...)   mode: MIN / CENTER / MAX
 AXIS_UI = {
-    "X": ("EVENT_X", (("MIN", "Left", "TRIA_LEFT"),
-                      ("CENTER", "Center", "DOT"),
-                      ("MAX", "Right", "TRIA_RIGHT"))),
-    "Y": ("EVENT_Y", (("MIN", "Front", "TRIA_DOWN"),
-                      ("CENTER", "Center", "DOT"),
-                      ("MAX", "Back", "TRIA_UP"))),
-    "Z": ("EVENT_Z", (("MIN", "Bottom", "TRIA_DOWN"),
-                      ("CENTER", "Middle", "DOT"),
-                      ("MAX", "Top", "TRIA_UP"))),
+    "X": (("MIN", "Left"), ("CENTER", "Center"), ("MAX", "Right")),
+    "Y": (("MIN", "Front"), ("CENTER", "Center"), ("MAX", "Back")),
+    "Z": (("MIN", "Bottom"), ("CENTER", "Middle"), ("MAX", "Top")),
 }
 
 _MODE_ITEMS = [
@@ -140,24 +139,55 @@ def compute_origin_points(context, objs, space, modes):
     return pts
 
 
-def apply_origin_points(context, pts):
-    """Move each object's origin to its world point (geometry stays put)."""
+def _keep_users_in_place(context, data, skip, delta):
+    """origin_set edits shared mesh data but only moves one user. Move the others
+    by the same local offset so no linked duplicate visibly jumps."""
+    users = [o for o in bpy.data.objects if o.data == data and o != skip]
+    if not users or delta.length < 1e-7:
+        return
+    context.view_layer.update()
+    shift = Matrix.Translation(delta)
+    for u in users:
+        u.matrix_world = u.matrix_world @ shift
+        for child in u.children:
+            if child.parent_type == "OBJECT":
+                child.matrix_parent_inverse = shift.inverted() @ child.matrix_parent_inverse
+
+
+def apply_origin_points(context, pts, kind="ORIGIN_CURSOR"):
+    """Move each object's origin to its world point (geometry stays put).
+
+    pts = {object: world point}. With kind="ORIGIN_GEOMETRY" the points are
+    ignored and Blender's median is used. Objects sharing one data block are
+    handled once (the active one wins), because they share one local origin.
+    """
     scene = context.scene
     vl = context.view_layer
     prev_sel = [o for o in vl.objects if o.select_get()]
     prev_active = vl.objects.active
     prev_cursor = scene.cursor.location.copy()
     done, failed = 0, 0
+    seen = set()
     try:
         for o in prev_sel:
             o.select_set(False)
-        for ob, pt in pts.items():
+        for ob in sorted(pts, key=lambda o: (o != prev_active, _depth(o))):
+            data = ob.data
+            if data in seen:
+                continue
+            seen.add(data)
             ob.select_set(True)
             vl.objects.active = ob
-            scene.cursor.location = pt
+            context.view_layer.update()
+            before = ob.matrix_world.copy()
+            if pts[ob] is not None:
+                scene.cursor.location = pts[ob]
             try:
-                bpy.ops.object.origin_set(type="ORIGIN_CURSOR")
+                bpy.ops.object.origin_set(type=kind, center="MEDIAN")
                 done += 1
+                context.view_layer.update()
+                delta = before.inverted_safe() @ ob.matrix_world.translation
+                _keep_users_in_place(context, data, ob, delta)
             except RuntimeError:
                 failed += 1
             ob.select_set(False)
@@ -172,6 +202,20 @@ def apply_origin_points(context, pts):
     return done, failed
 
 
+# ---- remembered axis buttons (per object, so the panel never lies) ----------
+def _get_state(ob, space):
+    saved, _, axes = ob.origo_state.partition("|")
+    parts = axes.split(",")
+    return parts if saved == space and len(parts) == 3 else ["NONE"] * 3
+
+
+def _set_state(objs, space, modes):
+    for ob in objs:
+        old = _get_state(ob, space)
+        new = [m if m is not None else o for m, o in zip(modes, old)]
+        ob.origo_state = space + "|" + ",".join(new)
+
+
 def run_origin(op, context, modes):
     p = context.scene.origo
     objs = _targets(context)
@@ -183,6 +227,8 @@ def run_origin(op, context, modes):
         op.report({"WARNING"}, "Selected objects have no geometry")
         return {"CANCELLED"}
     done, failed = apply_origin_points(context, pts)
+    if done:
+        _set_state(pts, p.space, modes)
     if failed:
         op.report({"WARNING"}, f"Origin moved on {done}, failed on {failed} (linked data?)")
     return {"FINISHED"} if done else {"CANCELLED"}
@@ -191,65 +237,67 @@ def run_origin(op, context, modes):
 # --------------------------------------------------------------------------
 #  Live randomize (seeded, non-destructive transform jitter)
 # --------------------------------------------------------------------------
-_random_base = {}  # object name -> (base matrix, last applied matrix)
+_BASE, _LAST = "origo_base", "origo_last"  # stored on the object: undo/save safe
 
 
-def _mat_close(a, b, tol=1e-9):
-    return all(abs(a[i][j] - b[i][j]) <= tol for i in range(4) for j in range(4))
+def _pack(m):
+    return [v for row in m for v in row]
+
+
+def _unpack(a):
+    return Matrix([a[i:i + 4] for i in range(0, 16, 4)])
+
+
+def _base_matrix(o):
+    """The transform to randomize from. A new one is taken only if the object
+    is untouched, or was moved by hand since the last randomize."""
+    if _BASE in o and _LAST in o:
+        now, last = _pack(o.matrix_world), list(o[_LAST])
+        if all(abs(a - b) <= 1e-5 * max(1.0, abs(b)) for a, b in zip(now, last)):
+            return _unpack(list(o[_BASE]))
+    return o.matrix_world.copy()
 
 
 def _randomize_apply(context):
     """Re-place the selected objects with a seeded random transform, live.
 
-    A per-object base transform is remembered the first time an object is
-    touched; every later seed / toggle change re-randomizes FROM that base,
-    so the effect never accumulates and stays reproducible per seed.
+    Everything (including the scatter radius) is derived from the base
+    transforms, so changing the seed or toggles never accumulates.
     """
     if context.mode != "OBJECT":
         return
-    sel = list(context.selected_objects)
+    sel = sorted(context.selected_objects, key=_depth)
     if not sel:
         return
     s = context.scene.origo_drop
-    do_loc, do_rot, do_scale = s.rnd_loc, s.rnd_rot, s.rnd_scale
-    if not (do_loc or do_rot or do_scale):
-        return
+    context.view_layer.update()
+    bases = {o: _base_matrix(o) for o in sel}
 
-    # footprint radius from the combined world bounding box of the selection
-    pts = []
-    for o in sel:
-        mw = o.matrix_world
-        pts.extend(mw @ Vector(c) for c in o.bound_box)
-    radius = 0.0
-    if pts:
-        dx = max(p.x for p in pts) - min(p.x for p in pts)
-        dy = max(p.y for p in pts) - min(p.y for p in pts)
-        radius = 0.5 * max(dx, dy)
+    pts = [bases[o] @ Vector(c) for o in sel for c in o.bound_box]
+    radius = 0.5 * max(max(p.x for p in pts) - min(p.x for p in pts),
+                       max(p.y for p in pts) - min(p.y for p in pts))
 
     for o in sel:
-        cur = o.matrix_world.copy()
-        rec = _random_base.get(o.name)
-        if rec is None or not _mat_close(cur, rec[1]):
-            # never touched yet, or moved/undone by hand -> take a new base
-            rec = (cur.copy(), cur.copy())
-        base = rec[0]
+        base = bases[o]
         rng = random.Random(f"{s.seed}|{o.name}")
+        # draw every value even when its toggle is off, so turning one toggle
+        # on or off does not reshuffle the others
+        a = rng.uniform(0.0, 2.0 * pi)
+        ang = rng.uniform(0.0, 2.0 * pi)
+        r = radius * sqrt(rng.random())
+        f = rng.uniform(0.7, 1.3)
 
         m = base.copy()
-        if do_rot:
-            a = rng.uniform(0.0, 2.0 * pi)
-            piv = base.translation
-            m = (Matrix.Translation(piv) @ Matrix.Rotation(a, 4, "Z")
-                 @ Matrix.Translation(-piv)) @ m
-        if do_loc and radius > 0.0:
-            ang = rng.uniform(0.0, 2.0 * pi)
-            r = radius * sqrt(rng.random())
+        if s.rnd_rot:
+            m = _rot_about(base.translation, Matrix.Rotation(a, 4, "Z")) @ m
+        if s.rnd_loc:
             m = Matrix.Translation((cos(ang) * r, sin(ang) * r, 0.0)) @ m
-        if do_scale:
-            f = rng.uniform(0.7, 1.3)
+        if s.rnd_scale:
             m = m @ Matrix.Scale(f, 4)
         o.matrix_world = m
-        _random_base[o.name] = (base, m.copy())
+        context.view_layer.update()
+        o[_BASE] = _pack(base)
+        o[_LAST] = _pack(o.matrix_world)
 
 
 def _on_random_update(self, context):
@@ -280,23 +328,6 @@ class ORIGO_Props(PropertyGroup):
         ],
         default="MEDIAN",
     )
-    # last applied position per axis (drives the lit button in the panel)
-    axis_x: EnumProperty(
-        name="X State",
-        items=[("NONE", "", ""), ("MIN", "", ""), ("CENTER", "", ""), ("MAX", "", "")],
-        default="NONE",
-    )
-    axis_y: EnumProperty(
-        name="Y State",
-        items=[("NONE", "", ""), ("MIN", "", ""), ("CENTER", "", ""), ("MAX", "", "")],
-        default="NONE",
-    )
-    axis_z: EnumProperty(
-        name="Z State",
-        items=[("NONE", "", ""), ("MIN", "", ""), ("CENTER", "", ""), ("MAX", "", "")],
-        default="NONE",
-    )
-
 
 class ORIGO_DropProps(PropertyGroup):
     target: EnumProperty(
@@ -446,40 +477,26 @@ class ORIGO_OT_quick(Operator):
 
     def execute(self, context):
         kind = self.kind
-        p = context.scene.origo
-        if kind == "CENTER":
-            res = run_origin(self, context, ("CENTER", "CENTER", "CENTER"))
-            state = ("CENTER", "CENTER", "CENTER")
-        elif kind == "GROUND":
-            res = run_origin(self, context, ("CENTER", "CENTER", "MIN"))
-            state = ("CENTER", "CENTER", "MIN")
-        elif kind == "TOP":
-            res = run_origin(self, context, ("CENTER", "CENTER", "MAX"))
-            state = ("CENTER", "CENTER", "MAX")
+        modes = {"CENTER": ("CENTER", "CENTER", "CENTER"),
+                 "GROUND": ("CENTER", "CENTER", "MIN"),
+                 "TOP": ("CENTER", "CENTER", "MAX")}.get(kind)
+        if modes:
+            return run_origin(self, context, modes)
+
+        objs = [o for o in context.selected_objects if o.data is not None]
+        if not objs:
+            self.report({"WARNING"}, "Selected objects have no origin to move")
+            return {"CANCELLED"}
+        if kind == "MEDIAN":
+            done, failed = apply_origin_points(context, dict.fromkeys(objs), "ORIGIN_GEOMETRY")
         else:
-            res = None
-            state = ("NONE", "NONE", "NONE")
-        if res is not None:
-            if "FINISHED" not in res:
-                return res
-        else:
-            try:
-                if kind == "MEDIAN":
-                    bpy.ops.object.origin_set(type="ORIGIN_GEOMETRY", center="MEDIAN")
-                elif kind == "CURSOR":
-                    bpy.ops.object.origin_set(type="ORIGIN_CURSOR")
-                else:
-                    cur = context.scene.cursor.location.copy()
-                    context.scene.cursor.location = (0.0, 0.0, 0.0)
-                    try:
-                        bpy.ops.object.origin_set(type="ORIGIN_CURSOR")
-                    finally:
-                        context.scene.cursor.location = cur
-            except RuntimeError as e:
-                self.report({"WARNING"}, str(e).strip())
-                return {"CANCELLED"}
-        p.axis_x, p.axis_y, p.axis_z = state
-        return {"FINISHED"}
+            pt = context.scene.cursor.location.copy() if kind == "CURSOR" else Vector()
+            done, failed = apply_origin_points(context, dict.fromkeys(objs, pt))
+        for o in objs:
+            o.origo_state = ""
+        if failed:
+            self.report({"WARNING"}, f"Origin moved on {done}, failed on {failed}")
+        return {"FINISHED"} if done else {"CANCELLED"}
 
 
 # --------------------------------------------------------------------------
@@ -508,7 +525,10 @@ class ORIGO_OT_cursor_to_selection(Operator):
         return context.mode == "OBJECT" or context.mode.startswith("EDIT")
 
     def execute(self, context):
-        res = _snap_cursor(context, context.scene.origo.cursor_mode)
+        try:
+            res = _snap_cursor(context, context.scene.origo.cursor_mode)
+        except RuntimeError:  # e.g. "Active" mode with no active element
+            res = {"CANCELLED"}
         if "FINISHED" not in res:
             self.report({"WARNING"}, "Nothing selected")
             return {"CANCELLED"}
@@ -532,7 +552,11 @@ class ORIGO_OT_origin_to_selection(Operator):
         if not edit_objs:
             return {"CANCELLED"}
         prev_cursor = scene.cursor.location.copy()
-        if "FINISHED" not in _snap_cursor(context, scene.origo.cursor_mode):
+        try:
+            res = _snap_cursor(context, scene.origo.cursor_mode)
+        except RuntimeError:
+            res = {"CANCELLED"}
+        if "FINISHED" not in res:
             self.report({"WARNING"}, "Nothing selected")
             return {"CANCELLED"}
         prev_active = vl.objects.active
@@ -542,7 +566,9 @@ class ORIGO_OT_origin_to_selection(Operator):
             for o in vl.objects:
                 o.select_set(o in edit_objs)
             vl.objects.active = prev_active if prev_active in edit_objs else edit_objs[0]
-            bpy.ops.object.origin_set(type="ORIGIN_CURSOR")
+            apply_origin_points(context, dict.fromkeys(edit_objs, scene.cursor.location.copy()))
+            for o in edit_objs:
+                o.origo_state = ""
             bpy.ops.object.mode_set(mode="EDIT")
         finally:
             for o, s in prev_sel.items():
@@ -888,32 +914,89 @@ class ORIGO_OT_drop(Operator):
 
 
 # --------------------------------------------------------------------------
-#  Randomize reset
+#  Randomize reset / shuffle, option buttons
 # --------------------------------------------------------------------------
 class ORIGO_OT_random_reset(Operator):
     bl_idname = "origo.random_reset"
     bl_label = "Reset Randomize"
-    bl_description = "Restore every object to the transform it had before the live randomize touched it"
+    bl_description = "Restore every object to the transform it had before Randomize touched it"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
     def poll(cls, context):
-        return context.mode == "OBJECT" and bool(_random_base)
+        return context.mode == "OBJECT"
 
     def execute(self, context):
-        restored = 0
-        for o in context.view_layer.objects:
-            rec = _random_base.get(o.name)
-            if rec is None:
-                continue
-            try:
-                o.matrix_world = rec[0]
-                restored += 1
-            except RuntimeError:
-                pass
-        _random_base.clear()
-        self.report({"INFO"}, f"Restored {restored} object(s)")
+        found = [o for o in context.view_layer.objects if _BASE in o]
+        for o in sorted(found, key=_depth):
+            o.matrix_world = _unpack(list(o[_BASE]))
+            del o[_BASE]
+            o.pop(_LAST, None)
+            context.view_layer.update()
+        self.report({"INFO"}, f"Restored {len(found)} object(s)")
         return {"FINISHED"}
+
+
+class ORIGO_OT_shuffle(Operator):
+    bl_idname = "origo.shuffle"
+    bl_label = "Shuffle"
+    bl_description = "Pick a new seed and randomize the selection"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT" and bool(context.selected_objects)
+
+    def execute(self, context):
+        context.scene.origo_drop.seed += 1  # the property update re-randomizes
+        return {"FINISHED"}
+
+
+_OPTION_TIPS = {
+    ("WORLD", "space"): "Use the world axes (the real top / bottom of the object in the scene)",
+    ("LOCAL", "space"): "Use the object's own axes (follows its rotation)",
+    ("MEDIAN", "cursor_mode"): "Average position of the selected elements",
+    ("BOUNDS", "cursor_mode"): "Center of the selection's bounding box",
+    ("ACTIVE", "cursor_mode"): "The active element",
+    ("SURFACE", "target"): "Land on the visible objects below (collision)",
+    ("GROUND", "target"): "Land on a flat ground plane (world Z)",
+}
+
+
+class ORIGO_OT_option(Operator):
+    """Segmented button with a colored icon (Blender enums cannot show custom icons)"""
+    bl_idname = "origo.option"
+    bl_label = "Set Option"
+    bl_options = {"INTERNAL", "UNDO"}
+
+    prop: StringProperty()
+    value: StringProperty()
+
+    @classmethod
+    def description(cls, context, properties):
+        return _OPTION_TIPS.get((properties.value, properties.prop), "")
+
+    def execute(self, context):
+        owner = context.scene.origo_drop if self.prop == "target" else context.scene.origo
+        setattr(owner, self.prop, self.value)
+        return {"FINISHED"}
+
+
+# --------------------------------------------------------------------------
+#  Icons
+# --------------------------------------------------------------------------
+_icons = None
+
+
+def _ic(name):
+    return _icons[name].icon_id
+
+
+def _load_icons():
+    global _icons
+    _icons = bpy.utils.previews.new()
+    for path in sorted((Path(__file__).parent / "icons").glob("*.png")):
+        _icons.load(path.stem, str(path), "IMAGE")
 
 
 # --------------------------------------------------------------------------
@@ -931,53 +1014,74 @@ def draw_credit(layout):
     op.url = SITE_URL
 
 
+def _segmented(layout, owner, prop, items, scale=1.35):
+    row = layout.row(align=True)
+    row.scale_y = scale
+    for value, label, icon in items:
+        op = row.operator("origo.option", text=label, icon_value=_ic(icon),
+                          depress=getattr(owner, prop) == value)
+        op.prop, op.value = prop, value
+
+
+def _big(layout, idname, text, icon, scale=1.9):
+    row = layout.row()
+    row.scale_y = scale
+    return row.operator(idname, text=text, icon_value=_ic(icon))
+
+
 class _Base:
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = TAB
+    header_icon = ""
+
+    def draw_header(self, context):
+        if self.header_icon:
+            self.layout.label(text="", icon_value=_ic(self.header_icon))
 
 
 class ORIGO_PT_origin(_Base, Panel):
     bl_idname = "ORIGO_PT_origin"
     bl_label = "Origin"
+    bl_order = 0
+    header_icon = "sec_origin"
 
     @classmethod
     def poll(cls, context):
         return context.mode == "OBJECT"
 
-    def draw_header(self, context):
-        self.layout.label(text="", icon="OBJECT_ORIGIN")
-
     def draw(self, context):
         layout = self.layout
         p = context.scene.origo
+        sel = context.selected_objects
+        ob = context.active_object
 
-        if not context.selected_objects:
-            layout.label(text="Select an object", icon="INFO")
+        info = layout.row()
+        if not sel:
+            info.label(text="Select an object", icon="INFO")
+        else:
+            one = ob if ob in sel else sel[0]
+            name = one.name if len(sel) == 1 else f"{len(sel)} objects"
+            info.label(text=name, icon="OBJECT_DATA")
 
-        row = layout.row(align=True)
-        row.scale_y = 1.5
-        row.prop(p, "space", expand=True)
+        _segmented(layout, p, "space", (("WORLD", "World", "world"), ("LOCAL", "Local", "local")))
 
-        layout.separator(factor=0.4)
-
-        col = layout.column(align=True)
-        for axis in ("X", "Y", "Z"):
-            axis_icon, items = AXIS_UI[axis]
-            split = col.split(factor=0.16, align=True)
+        state = _get_state(ob, p.space) if ob and ob in sel else ["NONE"] * 3
+        box = layout.box().column()
+        for i, (axis, items) in enumerate(AXIS_UI.items()):
+            a = axis.lower()
+            split = box.split(factor=0.13, align=True)
             lab = split.row()
             lab.scale_y = 1.45
-            lab.label(text="", icon=axis_icon)
+            lab.alignment = "CENTER"
+            lab.label(text="", icon_value=_ic(f"axis_{a}"))
             btns = split.row(align=True)
             btns.scale_y = 1.45
-            current = getattr(p, "axis_" + axis.lower())
-            for mode, label, icon in items:
-                op = btns.operator("origo.set_axis", text=label, icon=icon,
-                                   depress=(current == mode))
+            for mode, label in items:
+                op = btns.operator("origo.set_axis", text=label, depress=state[i] == mode,
+                                   icon_value=_ic(f"pos_{a}_{mode.lower()}"))
                 op.axis = axis
                 op.mode = mode
-            if axis != "Z":
-                col.separator(factor=0.35)
 
 
 class ORIGO_PT_origin_quick(_Base, Panel):
@@ -991,103 +1095,73 @@ class ORIGO_PT_origin_quick(_Base, Panel):
 
     def draw(self, context):
         grid = self.layout.grid_flow(row_major=True, columns=2, even_columns=True, even_rows=True, align=True)
-        grid.scale_y = 1.35
+        grid.scale_y = 1.45
         for kind, label, icon in (
-            ("CENTER", "Center", "ANCHOR_CENTER"),
-            ("GROUND", "Ground", "ANCHOR_BOTTOM"),
-            ("TOP", "Top", "ANCHOR_TOP"),
-            ("MEDIAN", "Median", "PIVOT_MEDIAN"),
-            ("CURSOR", "3D Cursor", "PIVOT_CURSOR"),
-            ("WORLD", "World 0,0,0", "WORLD_DATA"),
+            ("CENTER", "Center", "q_center"),
+            ("GROUND", "Ground", "q_ground"),
+            ("TOP", "Top", "q_top"),
+            ("MEDIAN", "Median", "q_median"),
+            ("CURSOR", "3D Cursor", "q_cursor"),
+            ("WORLD", "World 0,0,0", "q_world"),
         ):
-            grid.operator("origo.quick", text=label, icon=icon).kind = kind
+            grid.operator("origo.quick", text=label, icon_value=_ic(icon)).kind = kind
 
 
 class ORIGO_PT_cursor(_Base, Panel):
     bl_idname = "ORIGO_PT_cursor"
     bl_label = "3D Cursor"
+    bl_order = 1
+    header_icon = "sec_cursor"
 
     @classmethod
     def poll(cls, context):
         return context.mode == "OBJECT" or context.mode.startswith("EDIT")
 
-    def draw_header(self, context):
-        self.layout.label(text="", icon="CURSOR")
-
     def draw(self, context):
         layout = self.layout
-        p = context.scene.origo
-
-        row = layout.row()
-        row.scale_y = 2.6
-        row.operator("origo.cursor_to_selection", text="Cursor to Selection", icon="CURSOR")
-
-        row = layout.row(align=True)
-        row.prop(p, "cursor_mode", expand=True)
-
-        layout.separator(factor=0.4)
+        _big(layout, "origo.cursor_to_selection", "Cursor to Selection", "to_selection", 2.2)
+        _segmented(layout, context.scene.origo, "cursor_mode",
+                   (("MEDIAN", "Median", "c_median"), ("BOUNDS", "Bounds", "c_bounds"),
+                    ("ACTIVE", "Active", "c_active")), 1.15)
         col = layout.column(align=True)
-        col.scale_y = 1.25
+        col.scale_y = 1.3
         if context.mode == "EDIT_MESH":
-            col.operator("origo.origin_to_selection", icon="OBJECT_ORIGIN")
-        col.operator("view3d.snap_cursor_to_center", text="Cursor to World Center", icon="WORLD_DATA")
+            col.operator("origo.origin_to_selection", icon_value=_ic("origin_sel"))
+        col.operator("view3d.snap_cursor_to_center", text="Cursor to World Center",
+                     icon_value=_ic("q_world"))
 
 
 class ORIGO_PT_drop(_Base, Panel):
     bl_idname = "ORIGO_PT_drop"
     bl_label = "Drop to Surface"
+    bl_order = 2
+    header_icon = "sec_drop"
 
     @classmethod
     def poll(cls, context):
         return context.mode == "OBJECT"
 
-    def draw_header(self, context):
-        self.layout.label(text="", icon="TRIA_DOWN_BAR")
-
     def draw(self, context):
         layout = self.layout
         s = context.scene.origo_drop
+        _big(layout, "origo.drop", f"Drop   ({DROP_KEY})", "sec_drop", 2.2)
+        _segmented(layout, s, "target",
+                   (("SURFACE", "Surface", "d_surface"), ("GROUND", "Ground", "d_ground")))
 
-        row = layout.row()
-        row.scale_y = 1.8
-        row.operator("origo.drop", text=f"Drop   ({DROP_KEY})", icon="TRIA_DOWN_BAR")
-
-        row = layout.row(align=True)
-        row.scale_y = 1.2
-        row.prop(s, "target", expand=True)
-
-        col = layout.column(align=True)
         if s.target == "SURFACE":
-            col.prop(s, "align_normal")
-            col.prop(s, "collide_selection")
+            row = layout.row(align=True)
+            row.scale_y = 1.3
+            row.prop(s, "align_normal", text="Align", toggle=True, icon_value=_ic("d_align"))
+            row.prop(s, "collide_selection", text="Stack", toggle=True, icon_value=_ic("d_collide"))
         else:
-            col.prop(s, "ground_z")
+            layout.prop(s, "ground_z")
 
 
 class ORIGO_PT_drop_more(_Base, Panel):
     bl_idname = "ORIGO_PT_drop_more"
     bl_label = "More Options"
     bl_parent_id = "ORIGO_PT_drop"
-    bl_options = {"DEFAULT_CLOSED"}
-
-    @classmethod
-    def poll(cls, context):
-        return (context.mode == "OBJECT"
-                and context.scene.origo_drop.target == "SURFACE")
-
-    def draw(self, context):
-        layout = self.layout
-        layout.use_property_split = True
-        layout.use_property_decorate = False
-        s = context.scene.origo_drop
-        layout.prop(s, "surface_object")
-        layout.prop(s, "method")
-
-
-class ORIGO_PT_drop_random(_Base, Panel):
-    bl_idname = "ORIGO_PT_drop_random"
-    bl_label = "Randomize"
-    bl_parent_id = "ORIGO_PT_drop"
+    bl_order = 0
     bl_options = {"DEFAULT_CLOSED"}
 
     @classmethod
@@ -1100,20 +1174,57 @@ class ORIGO_PT_drop_random(_Base, Panel):
         layout.use_property_decorate = False
         s = context.scene.origo_drop
 
+        col = layout.column()
+        if s.target == "SURFACE":
+            col.prop(s, "surface_object")
+        col.prop(s, "method")
+        if s.method == "MESH":
+            col.prop(s, "samples")
+        col.prop(s, "offset")
+
         col = layout.column(align=True)
-        col.prop(s, "rnd_loc")
-        col.prop(s, "rnd_rot")
-        col.prop(s, "rnd_scale")
+        col.prop(s, "random_location")
+        col.prop(s, "random_rotation")
+
+        col = layout.column(heading="Options")
+        col.prop(s, "allow_up", text="Lift Sunk Objects")
+        col.prop(s, "affect_children", text="Selected Children")
+
+
+class ORIGO_PT_drop_random(_Base, Panel):
+    bl_idname = "ORIGO_PT_drop_random"
+    bl_label = "Randomize"
+    bl_parent_id = "ORIGO_PT_drop"
+    bl_order = 1
+    bl_options = {"DEFAULT_CLOSED"}
+    header_icon = "sec_random"
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT"
+
+    def draw(self, context):
+        layout = self.layout
+        s = context.scene.origo_drop
+
+        row = layout.row(align=True)
+        row.scale_y = 1.45
+        for prop, label, icon in (("rnd_loc", "Move", "r_loc"), ("rnd_rot", "Rotate", "r_rot"),
+                                  ("rnd_scale", "Scale", "r_scale")):
+            row.prop(s, prop, text=label, toggle=True, icon_value=_ic(icon))
 
         layout.prop(s, "seed")
 
-        row = layout.row()
-        row.operator("origo.random_reset", text="Reset", icon="LOOP_BACK")
+        row = layout.row(align=True)
+        row.scale_y = 1.45
+        row.operator("origo.shuffle", icon_value=_ic("r_shuffle"))
+        row.operator("origo.random_reset", text="Reset", icon_value=_ic("r_reset"))
 
 
 class ORIGO_PT_about(_Base, Panel):
     bl_idname = "ORIGO_PT_about"
     bl_label = "About"
+    bl_order = 3
     bl_options = {"DEFAULT_CLOSED"}
 
     def draw(self, context):
@@ -1139,6 +1250,8 @@ classes = (
     ORIGO_OT_origin_to_selection,
     ORIGO_OT_drop,
     ORIGO_OT_random_reset,
+    ORIGO_OT_shuffle,
+    ORIGO_OT_option,
     ORIGO_PT_origin,
     ORIGO_PT_origin_quick,
     ORIGO_PT_cursor,
@@ -1153,8 +1266,10 @@ _keymaps = []
 
 
 def register():
+    _load_icons()
     for c in classes:
         bpy.utils.register_class(c)
+    bpy.types.Object.origo_state = StringProperty(options={"HIDDEN"})
     bpy.types.Scene.origo = PointerProperty(type=ORIGO_Props)
     bpy.types.Scene.origo_drop = PointerProperty(type=ORIGO_DropProps)
 
@@ -1172,8 +1287,10 @@ def unregister():
 
     del bpy.types.Scene.origo_drop
     del bpy.types.Scene.origo
+    del bpy.types.Object.origo_state
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
+    bpy.utils.previews.remove(_icons)
 
 
 if __name__ == "__main__":

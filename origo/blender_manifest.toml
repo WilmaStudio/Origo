@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "origo"
-version = "1.1.0"
+version = "2.0.0"
 name = "Origo"
 tagline = "Fast origin placement, 3D cursor tools and drop to surface"
 maintainer = "wilmastudio.co"

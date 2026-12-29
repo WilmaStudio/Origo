@@ -1,0 +1,149 @@
+
+== S0: registration & icons  (+0.0s) ==
+  [PASS] PropertyGroup ORIGO_Props registered
+  [PASS] DropProps group registered
+  [PASS] all 8 operators registered  | missing=[]
+  [PASS] all 7 panels registered  | missing=[]
+  [PASS] AddonPreferences registered
+  [PASS] Scene.origo exists
+  [PASS] Scene.origo_drop exists
+  [PASS] Object.origo_state exists
+  [PASS] all 38 referenced UI icons resolve  | 38 previews loaded
+  [PASS] every PNG in the package is loadable by Blender previews  | 38 png files, 38 previews
+
+== S1: panel/operator poll functions  (+0.0s) ==
+  [PASS] set_axis.poll False (no selection)
+  [PASS] quick.poll False (no selection)
+  [PASS] drop.poll False (no selection)
+  [PASS] set_axis.poll True (object selected)
+  [PASS] drop.poll True (object selected)
+  [PASS] origin panel.poll True in OBJECT
+  [PASS] cursor panel.poll True in OBJECT
+  [PASS] origin_to_selection.poll False in OBJECT
+
+== S2: panel draw() smoke test (mock layout, all state branches)  (+0.0s) ==
+  [PASS] draw() with no selection (5 panels)
+  [PASS] draw() with selection, all option branches (9 draws)
+  [PASS] cursor panel draw() in EDIT_MESH
+
+== S3: quick presets (Center / Ground / Top / Median / Cursor / World)  (+0.0s) ==
+  [PASS] quick CENTER origin
+  [PASS] quick CENTER keeps geometry
+  [PASS] quick GROUND origin (bottom-center)
+  [PASS] quick TOP origin (top-center)
+  [PASS] quick MEDIAN origin (vertex median)  | expected=(np.float64(0.9), np.float64(0.9), np.float64(0.6))
+  [PASS] quick CURSOR origin
+  [PASS] 3D cursor restored after operation
+  [PASS] quick WORLD origin (0,0,0)
+  [PASS] quick with empty selection -> CANCELLED/poll-blocked
+  [PASS] set_axis with empty selection -> CANCELLED/poll-blocked
+
+== S4: per-axis buttons in WORLD space + remembered state  (+0.0s) ==
+  [PASS] preset GROUND lights its buttons (X/Y Center, Z Bottom)  | WORLD|CENTER,CENTER,MIN
+  [PASS] axis X Right/MAX
+  [PASS] state remembers X  | WORLD|MAX,CENTER,MIN
+  [PASS] axis Y Front/MIN
+  [PASS] state remembers X+Y  | WORLD|MAX,MIN,MIN
+  [PASS] axis Z Top/MAX
+  [PASS] state remembers X+Y+Z  | WORLD|MAX,MIN,MAX
+  [PASS] axis Z Bottom/MIN
+  [PASS] state updated again  | WORLD|MAX,MIN,MIN
+  [PASS] geometry never jumps during axis moves
+  [PASS] axis X Center
+  [PASS] state parses via _get_state
+  [PASS] state resets for other space
+
+== S5: per-axis buttons in LOCAL space (rotated object)  (+0.0s) ==
+  [PASS] option op sets space
+  [PASS] local Z Top = mw @ local point  | expected=(0.5, 0.0, 0.866)
+  [PASS] local keeps geometry
+  [PASS] local X Right = mw @ local point
+  [PASS] world X Right on rotated cube  | world max x=1.366, origin x=1.366
+
+== S6: multi-object selection  (+0.0s) ==
+  [PASS] object A origin at own bottom
+  [PASS] object B origin at own bottom
+  [PASS] state stored on both  | a=WORLD|CENTER,CENTER,MIN b=WORLD|CENTER,CENTER,MIN
+  [PASS] empty selection -> CANCELLED
+
+== S7: linked duplicates must not jump  (+0.0s) ==
+  [PASS] linked A geometry stays
+  [PASS] linked B geometry stays (no visible jump)
+  [PASS] A origin at X MAX
+  [PASS] B origin shifted by same delta (geometry kept)
+
+== S8: children keep their world position  (+0.0s) ==
+  [PASS] parent origin at top
+  [PASS] parent geometry stays
+  [PASS] child geometry stays
+
+== S9: 3D cursor buttons — Object Mode (Median / Bounds / Active)  (+0.0s) ==
+  [PASS] cursor Median = mean of origins  | cursor=(2.0, 0.0, 0.0)
+  [PASS] option op sets cursor_mode
+  [PASS] cursor Bounds = bbox center of origins
+  [PASS] cursor Active = active object origin
+  [PASS] origin_to_selection.poll True in EDIT_MESH
+
+== S10: Edit Mode — Cursor to Selection + Origin to Selection  (+0.0s) ==
+  [PASS] edit cursor Median of 4 top verts
+  [PASS] edit cursor Median of 5 verts (mean)  | cursor=(-0.2, -0.2, 0.6), expected=(-0.2, -0.2, 0.6)
+  [PASS] edit cursor Bounds (bbox center)
+  [PASS] edit cursor Active vertex
+  [PASS] origin_to_selection returns FINISHED
+  [PASS] origin moved to selected verts
+  [PASS] still in Edit Mode afterwards
+  [PASS] edit origin move keeps geometry
+  [PASS] 3D cursor restored
+
+== S11: Drop to Surface (Ground / Surface / only-on / stack / children)  (+0.0s) ==
+  [PASS] option op sets target
+  [PASS] GROUND + ORIGIN: origin lands on Z=0
+  [PASS] GROUND + BOUNDS: bbox bottom on Z=0
+  [PASS] GROUND + MESH: lowest vertex on Z=0
+  [PASS] GROUND + offset 0.5 -> bottom at 0.5  | bottom=0.5000
+  [PASS] allow_up OFF: sunk object untouched
+  [PASS] allow_up ON: sunk object lifted  | bottom=0.0000
+  [PASS] SURFACE flat plane: bottom on Z=0
+  [PASS] SURFACE keeps XY
+  [PASS] tilted surface: deepest contact touches plane  | min gap=0.00000
+  [PASS] tilted surface: no penetration
+  [PASS] default lands on highest surface (Z=2)
+  [PASS] 'Only on' restricts landing to that object (Z=0)
+  [PASS] stacked: A stays on plane
+  [PASS] stacked: B lands on top of A (Z=2)  | B bottom=2.0000
+  [PASS] parent dropped alone (bottom 0)
+  [PASS] child simply follows parent (bottom 1)  | child bottom=1.0000
+  [PASS] affect_children: parent lands (0)
+  [PASS] affect_children: child drops independently (0)
+  [PASS] drop random_location deterministic with same seed  | shift1=(-1.234, -1.202, 1.0)
+
+== S12: Randomize — live seed, toggles, shuffle, reset  (+0.1s) ==
+  [PASS] randomize moves the object
+  [PASS] rotation untouched when Rotate off
+  [PASS] scale untouched when Scale off
+  [PASS] Reset restores exact transform
+  [PASS] same seed reproduces placement
+  [PASS] shuffle increments seed
+  [PASS] shuffle changes placement
+  [PASS] scale toggle keeps loc/rot (no reshuffle)
+  [PASS] scale actually randomized
+  [PASS] rot toggle keeps location
+  [PASS] rot toggle changes rotation
+  [PASS] final reset works
+
+== S13: hotkey (V) registration  (+0.1s) ==
+  [PASS] origo.drop bound in Object Mode
+  [PASS] hotkey is V
+
+== S14: unregister/register roundtrip  (+0.1s) ==
+  [PASS] unregister + register clean
+  [PASS] operator works after re-register
+
+== S15: screenshot of live UI  (+0.1s) ==
+  [INFO] space props: []
+  [INFO] screenshot saved
+
+==============================================================
+ORIGO 2.0.0 TEST SUMMARY — Blender 5.2.6 LTS
+PASS 110 / FAIL 0 / SKIP 0  (total 110)
+==============================================================
